@@ -1,8 +1,30 @@
-use meridian_ledger::{Ledger, LedgerLine, PostRequest, PayoutIntent};
+use meridian_ledger::http::HttpServer;
+use meridian_ledger::{Ledger, LedgerLine, PayoutIntent, PostRequest};
+use std::env;
 use std::sync::Arc;
 use std::thread;
 
 fn main() {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("serve") {
+        let addr = args
+            .get(1)
+            .map(String::as_str)
+            .unwrap_or("127.0.0.1:8080");
+        let wal_path = args.get(2).map(String::as_str).unwrap_or("meridian.wal");
+        let ledger = Arc::new(Ledger::open(wal_path).expect("failed to open WAL"));
+        let server = HttpServer::bind(addr, ledger).expect("failed to bind HTTP server");
+        println!("meridian-ledger listening on http://{} (wal={wal_path})", server.addr());
+        // Park main thread until process signal terminates the server.
+        loop {
+            thread::park();
+        }
+    }
+
+    run_demo();
+}
+
+fn run_demo() {
     let ledger = Arc::new(Ledger::new());
     ledger.create_account("clearing", "GBP", true).unwrap();
     ledger.create_account("merchant", "GBP", false).unwrap();
@@ -78,7 +100,7 @@ fn main() {
     assert_eq!(total, 0);
     println!(
         "entries={} customer={} merchant={} clearing={} outbox_sent={} sum={}",
-        ledger.journal_snapshot().len(),
+        ledger.entry_count(),
         ledger.balance("customer").unwrap(),
         ledger.balance("merchant").unwrap(),
         ledger.balance("clearing").unwrap(),

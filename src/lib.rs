@@ -1,6 +1,12 @@
+pub mod http;
+pub mod wal;
+
 use std::collections::HashMap;
 use std::fmt;
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use crate::wal::{Wal, WalRecord};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Direction {
@@ -58,15 +64,19 @@ struct CanonicalRequest {
 
 impl CanonicalRequest {
     fn from_request(req: &PostRequest) -> Self {
-        let mut lines = req.lines.clone();
-        lines.sort();
+        Self::from_parts(&req.currency, &req.lines, req.payout.as_ref())
+    }
+
+    fn from_parts(currency: &str, lines: &[LedgerLine], payout: Option<&PayoutIntent>) -> Self {
+        let mut sorted = lines.to_vec();
+        sorted.sort();
         Self {
-            currency: req.currency.to_ascii_uppercase(),
-            lines,
-            payout: req.payout.as_ref().map(|p| PayoutIntent {
+            currency: currency.trim().to_ascii_uppercase(),
+            lines: sorted,
+            payout: payout.map(|p| PayoutIntent {
                 destination: p.destination.clone(),
                 amount_minor: p.amount_minor,
-                currency: p.currency.to_ascii_uppercase(),
+                currency: p.currency.trim().to_ascii_uppercase(),
             }),
         }
     }
@@ -135,6 +145,8 @@ pub enum LedgerError {
     OutboxEventNotFound(u64),
     OutboxNotLeasedBy(u64, String),
     InvalidPayout(String),
+    Io(String),
+    WalCorrupt(String),
 }
 
 impl fmt::Display for LedgerError {
@@ -157,6 +169,7 @@ struct LedgerStore {
     journal: Vec<JournalEntry>,
     idempotency: HashMap<String, (CanonicalRequest, u64, Option<u64>)>,
     outbox: Vec<OutboxEvent>,
+    wal: Option<Wal>,
 }
 
 /// Thread-safe double-entry ledger using lexicographically ordered per-account locks.
@@ -181,8 +194,20 @@ impl Ledger {
                 journal: Vec::new(),
                 idempotency: HashMap::new(),
                 outbox: Vec::new(),
+                wal: None,
             }),
         }
+    }
+
+    /// Opens or creates a WAL-backed ledger, replaying all valid frames and truncating any torn tail.
+    pub fn open(wal_path: impl AsRef<Path>) -> Result<Self, LedgerError> {
+        let (wal, records) = Wal::open(wal_path)?;
+        let ledger = Self::new();
+        for record in records {
+            ledger.replay_record(record)?;
+        }
+        ledger.store.lock().expect("store mutex poisoned").wal = Some(wal);
+        Ok(ledger)
     }
 
     pub fn create_account(
@@ -196,6 +221,15 @@ impl Ledger {
         let mut map = self.accounts.lock().expect("accounts mutex poisoned");
         if map.contains_key(&id) {
             return Err(LedgerError::AccountExists(id));
+        }
+        // Lock hierarchy: accounts -> store (contains WAL).
+        let mut store = self.store.lock().expect("store mutex poisoned");
+        if let Some(ref mut wal) = store.wal {
+            wal.append(&WalRecord::CreateAccount {
+                id: id.clone(),
+                currency: code.clone(),
+                allow_overdraft,
+            })?;
         }
         map.insert(
             id,
@@ -348,30 +382,49 @@ impl Ledger {
             return Err(LedgerError::IdempotencyConflict(req.idempotency_key));
         }
 
-        for ((_, state), next_balance) in guards.iter_mut().zip(pending_balances) {
-            state.balance_minor = next_balance;
-        }
-
         let journal_entry_id = store.next_journal_id;
-        store.next_journal_id += 1;
-
-        store.journal.push(JournalEntry {
+        let entry = JournalEntry {
             id: journal_entry_id,
             idempotency_key: req.idempotency_key.clone(),
             currency: currency.clone(),
             description: req.description,
             lines: req.lines,
+        };
+        let outbox_record = req.payout.map(|payout| {
+            let oid = store.next_outbox_id;
+            (
+                oid,
+                PayoutIntent {
+                    destination: payout.destination,
+                    amount_minor: payout.amount_minor,
+                    currency: currency.clone(),
+                },
+            )
         });
 
-        let outbox_event_id = req.payout.map(|payout| {
-            let oid = store.next_outbox_id;
+        // Persist and fsync WAL frame BEFORE mutating balances or in-memory store.
+        if let Some(ref mut wal) = store.wal {
+            wal.append(&WalRecord::PostEntry {
+                entry: entry.clone(),
+                outbox: outbox_record.clone(),
+            })?;
+        }
+
+        for ((_, state), next_balance) in guards.iter_mut().zip(pending_balances) {
+            state.balance_minor = next_balance;
+        }
+
+        store.next_journal_id += 1;
+        store.journal.push(entry);
+
+        let outbox_event_id = outbox_record.map(|(oid, payout)| {
             store.next_outbox_id += 1;
             store.outbox.push(OutboxEvent {
                 id: oid,
                 journal_entry_id,
                 destination: payout.destination,
                 amount_minor: payout.amount_minor,
-                currency,
+                currency: payout.currency,
                 status: OutboxStatus::Pending,
                 attempts: 0,
                 max_attempts: 5,
@@ -398,10 +451,23 @@ impl Ledger {
         lease_ms: u64,
         limit: usize,
     ) -> Vec<OutboxEvent> {
+        self.try_lease_outbox(worker, now_ms, lease_ms, limit)
+            .expect("WAL append failed while leasing outbox")
+    }
+
+    /// Fallible variant of `lease_outbox` that propagates WAL persistence errors.
+    pub fn try_lease_outbox(
+        &self,
+        worker: &str,
+        now_ms: u64,
+        lease_ms: u64,
+        limit: usize,
+    ) -> Result<Vec<OutboxEvent>, LedgerError> {
         let mut store = self.store.lock().expect("store mutex poisoned");
-        let mut leased = Vec::new();
-        for ev in &mut store.outbox {
-            if leased.len() >= limit {
+        let mut claim_indices = Vec::new();
+        let mut event_ids = Vec::new();
+        for (idx, ev) in store.outbox.iter().enumerate() {
+            if claim_indices.len() >= limit {
                 break;
             }
             let claimable = match &ev.status {
@@ -410,51 +476,86 @@ impl Ledger {
                 OutboxStatus::Sent | OutboxStatus::DeadLetter => false,
             };
             if claimable {
-                ev.attempts += 1;
-                ev.status = OutboxStatus::Leased {
-                    owner: worker.to_string(),
-                    expires_at_ms: now_ms.saturating_add(lease_ms),
-                };
-                leased.push(ev.clone());
+                claim_indices.push(idx);
+                event_ids.push(ev.id);
             }
         }
-        leased
+        if claim_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let expires_at_ms = now_ms.saturating_add(lease_ms);
+        if let Some(ref mut wal) = store.wal {
+            wal.append(&WalRecord::OutboxLease {
+                event_ids,
+                owner: worker.to_string(),
+                expires_at_ms,
+            })?;
+        }
+
+        let mut leased = Vec::with_capacity(claim_indices.len());
+        for idx in claim_indices {
+            let ev = &mut store.outbox[idx];
+            ev.attempts += 1;
+            ev.status = OutboxStatus::Leased {
+                owner: worker.to_string(),
+                expires_at_ms,
+            };
+            leased.push(ev.clone());
+        }
+        Ok(leased)
     }
 
     pub fn ack_outbox(&self, event_id: u64, worker: &str) -> Result<(), LedgerError> {
         let mut store = self.store.lock().expect("store mutex poisoned");
-        let ev = store
+        let idx = store
             .outbox
-            .iter_mut()
-            .find(|e| e.id == event_id)
+            .iter()
+            .position(|e| e.id == event_id)
             .ok_or(LedgerError::OutboxEventNotFound(event_id))?;
-        match &ev.status {
-            OutboxStatus::Leased { owner, .. } if owner == worker => {
-                ev.status = OutboxStatus::Sent;
-                Ok(())
-            }
-            _ => Err(LedgerError::OutboxNotLeasedBy(event_id, worker.to_string())),
+        match &store.outbox[idx].status {
+            OutboxStatus::Leased { owner, .. } if owner == worker => {}
+            _ => return Err(LedgerError::OutboxNotLeasedBy(event_id, worker.to_string())),
         }
+        if let Some(ref mut wal) = store.wal {
+            wal.append(&WalRecord::OutboxAck { event_id })?;
+        }
+        store.outbox[idx].status = OutboxStatus::Sent;
+        Ok(())
     }
 
     pub fn fail_outbox(&self, event_id: u64, worker: &str) -> Result<OutboxStatus, LedgerError> {
         let mut store = self.store.lock().expect("store mutex poisoned");
-        let ev = store
+        let idx = store
             .outbox
-            .iter_mut()
-            .find(|e| e.id == event_id)
+            .iter()
+            .position(|e| e.id == event_id)
             .ok_or(LedgerError::OutboxEventNotFound(event_id))?;
-        match &ev.status {
-            OutboxStatus::Leased { owner, .. } if owner == worker => {
-                ev.status = if ev.attempts >= ev.max_attempts {
-                    OutboxStatus::DeadLetter
-                } else {
-                    OutboxStatus::Pending
-                };
-                Ok(ev.status.clone())
-            }
-            _ => Err(LedgerError::OutboxNotLeasedBy(event_id, worker.to_string())),
+        match &store.outbox[idx].status {
+            OutboxStatus::Leased { owner, .. } if owner == worker => {}
+            _ => return Err(LedgerError::OutboxNotLeasedBy(event_id, worker.to_string())),
         }
+        let dead_letter = store.outbox[idx].attempts >= store.outbox[idx].max_attempts;
+        if let Some(ref mut wal) = store.wal {
+            wal.append(&WalRecord::OutboxFail {
+                event_id,
+                dead_letter,
+            })?;
+        }
+        store.outbox[idx].status = if dead_letter {
+            OutboxStatus::DeadLetter
+        } else {
+            OutboxStatus::Pending
+        };
+        Ok(store.outbox[idx].status.clone())
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.store
+            .lock()
+            .expect("store mutex poisoned")
+            .journal
+            .len()
     }
 
     pub fn journal_snapshot(&self) -> Vec<JournalEntry> {
@@ -463,6 +564,146 @@ impl Ledger {
             .expect("store mutex poisoned")
             .journal
             .clone()
+    }
+
+    fn replay_record(&self, record: WalRecord) -> Result<(), LedgerError> {
+        match record {
+            WalRecord::CreateAccount {
+                id,
+                currency,
+                allow_overdraft,
+            } => self.create_account(id, &currency, allow_overdraft),
+            WalRecord::PostEntry { entry, outbox } => {
+                let mut deltas: HashMap<String, i64> = HashMap::new();
+                let mut debits: i64 = 0;
+                let mut credits: i64 = 0;
+                for line in &entry.lines {
+                    if line.amount_minor <= 0 {
+                        return Err(LedgerError::NonPositiveAmount(line.amount_minor));
+                    }
+                    match line.direction {
+                        Direction::Debit => {
+                            debits = debits
+                                .checked_add(line.amount_minor)
+                                .ok_or(LedgerError::ArithmeticOverflow)?;
+                            let d = deltas.entry(line.account_id.clone()).or_insert(0);
+                            *d = d
+                                .checked_add(line.amount_minor)
+                                .ok_or(LedgerError::ArithmeticOverflow)?;
+                        }
+                        Direction::Credit => {
+                            credits = credits
+                                .checked_add(line.amount_minor)
+                                .ok_or(LedgerError::ArithmeticOverflow)?;
+                            let d = deltas.entry(line.account_id.clone()).or_insert(0);
+                            *d = d
+                                .checked_sub(line.amount_minor)
+                                .ok_or(LedgerError::ArithmeticOverflow)?;
+                        }
+                    }
+                }
+                if debits != credits {
+                    return Err(LedgerError::Unbalanced { debits, credits });
+                }
+
+                let mut ordered_ids: Vec<String> = deltas.keys().cloned().collect();
+                ordered_ids.sort();
+                let accounts = self.accounts.lock().expect("accounts mutex poisoned");
+                for id in &ordered_ids {
+                    let handle = accounts
+                        .get(id)
+                        .ok_or_else(|| LedgerError::AccountNotFound(id.clone()))?;
+                    let mut state = handle.lock().expect("account mutex poisoned");
+                    if state.currency != entry.currency {
+                        return Err(LedgerError::CurrencyMismatch {
+                            account_id: id.clone(),
+                            expected: state.currency.clone(),
+                            got: entry.currency.clone(),
+                        });
+                    }
+                    state.balance_minor = state
+                        .balance_minor
+                        .checked_add(deltas[id])
+                        .ok_or(LedgerError::ArithmeticOverflow)?;
+                }
+                drop(accounts);
+
+                let canonical = CanonicalRequest::from_parts(
+                    &entry.currency,
+                    &entry.lines,
+                    outbox.as_ref().map(|(_, p)| p),
+                );
+                let mut store = self.store.lock().expect("store mutex poisoned");
+                store.next_journal_id = store.next_journal_id.max(entry.id.saturating_add(1));
+                let outbox_id = outbox.map(|(oid, payout)| {
+                    store.next_outbox_id = store.next_outbox_id.max(oid.saturating_add(1));
+                    store.outbox.push(OutboxEvent {
+                        id: oid,
+                        journal_entry_id: entry.id,
+                        destination: payout.destination,
+                        amount_minor: payout.amount_minor,
+                        currency: payout.currency,
+                        status: OutboxStatus::Pending,
+                        attempts: 0,
+                        max_attempts: 5,
+                    });
+                    oid
+                });
+                store.idempotency.insert(
+                    entry.idempotency_key.clone(),
+                    (canonical, entry.id, outbox_id),
+                );
+                store.journal.push(entry);
+                Ok(())
+            }
+            WalRecord::OutboxLease {
+                event_ids,
+                owner,
+                expires_at_ms,
+            } => {
+                let mut store = self.store.lock().expect("store mutex poisoned");
+                for eid in event_ids {
+                    let ev = store
+                        .outbox
+                        .iter_mut()
+                        .find(|e| e.id == eid)
+                        .ok_or(LedgerError::OutboxEventNotFound(eid))?;
+                    ev.attempts += 1;
+                    ev.status = OutboxStatus::Leased {
+                        owner: owner.clone(),
+                        expires_at_ms,
+                    };
+                }
+                Ok(())
+            }
+            WalRecord::OutboxAck { event_id } => {
+                let mut store = self.store.lock().expect("store mutex poisoned");
+                let ev = store
+                    .outbox
+                    .iter_mut()
+                    .find(|e| e.id == event_id)
+                    .ok_or(LedgerError::OutboxEventNotFound(event_id))?;
+                ev.status = OutboxStatus::Sent;
+                Ok(())
+            }
+            WalRecord::OutboxFail {
+                event_id,
+                dead_letter,
+            } => {
+                let mut store = self.store.lock().expect("store mutex poisoned");
+                let ev = store
+                    .outbox
+                    .iter_mut()
+                    .find(|e| e.id == event_id)
+                    .ok_or(LedgerError::OutboxEventNotFound(event_id))?;
+                ev.status = if dead_letter {
+                    OutboxStatus::DeadLetter
+                } else {
+                    OutboxStatus::Pending
+                };
+                Ok(())
+            }
+        }
     }
 
     pub fn total_balance(&self, currency: &str) -> Result<i64, LedgerError> {
