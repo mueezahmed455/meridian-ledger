@@ -1,0 +1,13 @@
+[package]
+name = "meridian-ledger"
+version = "0.1.0"
+edition = "2024"
+description = "Immutable double-entry financial ledger core with exact i64 minor units, ordered account locking, idempotency keys, and transactional outbox."
+
+[lib]
+name = "meridian_ledger"
+path = "src/lib.rs"
+
+[[bin]]
+name = "meridian-ledger"
+path = "src/main.rs"
