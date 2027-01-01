@@ -271,6 +271,14 @@ impl Ledger {
         if debits != credits {
             return Err(LedgerError::Unbalanced { debits, credits });
         }
+        if let Some(ref payout) = req.payout
+            && payout.amount_minor > debits
+        {
+            return Err(LedgerError::InvalidPayout(format!(
+                "payout amount {} exceeds transaction total {debits}",
+                payout.amount_minor
+            )));
+        }
 
         let canonical = CanonicalRequest::from_request(&req);
 
@@ -573,6 +581,28 @@ mod tests {
             .unwrap_err();
         assert_eq!(err, LedgerError::NonPositiveAmount(0));
         assert_eq!(l.total_balance("GBP").unwrap(), 0);
+    }
+
+    #[test]
+    fn rejects_payout_exceeding_transaction_amount() {
+        let l = seeded_ledger();
+        let err = l
+            .post(PostRequest {
+                idempotency_key: "bad-payout".into(),
+                currency: "GBP".into(),
+                description: "oversized payout".into(),
+                lines: vec![LedgerLine::debit("bob", 1), LedgerLine::credit("alice", 1)],
+                payout: Some(PayoutIntent {
+                    destination: "acct_dest".into(),
+                    amount_minor: 100,
+                    currency: "GBP".into(),
+                }),
+            })
+            .unwrap_err();
+        assert!(matches!(err, LedgerError::InvalidPayout(_)));
+        assert_eq!(l.balance("alice").unwrap(), 100_000);
+        assert_eq!(l.balance("bob").unwrap(), 100_000);
+        assert!(l.lease_outbox("w1", 0, 50, 10).is_empty());
     }
 
     #[test]
